@@ -717,6 +717,19 @@ static void overload()
     CHECK(t.r.uninit() == sdrplay_api_Success);
 }
 
+/* Waits for the receiver to take the change asked for last, which makes it so many, and then until
+   it is time for the next. A program that only went by the clock would send a few at once after the
+   computer held it up, and the library makes one of those */
+static void stay(Radio1 &r, size_t tunes, Clock::time_point &next, milliseconds time)
+{
+    const auto late = Clock::now() + std::chrono::seconds(10);
+
+    while (r.stream->tunes().size() < tunes && Clock::now() < late) std::this_thread::sleep_for(std::chrono::microseconds(200));
+    CHECK(r.stream->tunes().size() == tunes);
+    next = std::max(next + time, Clock::now() + time / 2);
+    sleep_on_time(next);
+}
+
 /* 7.6, test report 12: the converters clip for a while after each change, which is no overload.
    A real one is found and ends as well while a program retunes all the time */
 static void overload_and_retunes()
@@ -760,8 +773,11 @@ static void overload_and_retunes()
                 r.p->rxChannelA->tunerParams.bwType = hops % 2 ? sdrplay_api_BW_5_000 : sdrplay_api_BW_1_536;
                 what = sdrplay_api_Update_Tuner_BwType;
             }
+
+            const size_t tunes = r.stream->tunes().size();
+
             CHECK(r.update(what) == sdrplay_api_Success);
-            sleep_on_time(next += milliseconds(ms * unhurried));
+            stay(r, tunes + 1, next, milliseconds(ms * unhurried));
         }
     };
     /* when an event came, in seconds of the stream: the number of the block before it */
@@ -787,7 +803,9 @@ static void overload_and_retunes()
     hop(100, 10);
     hop(60, 8);
     CHECK(events() == 0);
-    CHECK(r.l.count(&Block::rf) > 50 && r.l.count(&Block::gr) > 50);
+    /* Each was made, or stay() would say so. How many flags they give is the computer's matter: when
+       it is held up, one can begin before the one ahead of it has settled, and they share a flag */
+    CHECK(r.l.wait_flag(&Block::rf, 1) && r.l.wait_flag(&Block::gr, 1));
     /* nor are single samples */
     impulses = 1;
     CHECK(r.l.wait_blocks(static_cast<size_t>(fs / 2 / Delivery::block)));
@@ -855,10 +873,13 @@ static void agc_and_retunes()
 
     for (int k = 0; k < 100; k++) {
         r.rf() = 225e6 + 100e3 * (k % 7);
+
+        const size_t tunes = r.stream->tunes().size();
+
         CHECK(r.update(sdrplay_api_Update_Tuner_Frf) == sdrplay_api_Success);
-        sleep_on_time(next += milliseconds(10 * unhurried));
+        stay(r, tunes + 1, next, milliseconds(10 * unhurried));
     }
-    CHECK(r.l.count(&Block::rf) > 80);
+    CHECK(r.l.wait_flag(&Block::rf, 1));
     CHECK(r.l.count(sdrplay_api_GainChange) == 1);
     CHECK(r.uninit() == sdrplay_api_Success);
 }
@@ -1068,6 +1089,8 @@ static void retunes(double fs, sdrplay_api_TransferModeT mode, bool with_losses)
 
     r.fs() = fs;
     r.p->devParams->mode = mode;
+    /* so are the limits in time below: in the stream's own time they stay the same */
+    r.stream->slower = unhurried;
     CHECK(r.init() == sdrplay_api_Success);
     CHECK(r.l.wait_blocks(3));
     for (int k = 0; k < n; k++) {
@@ -1124,8 +1147,8 @@ static void retunes(double fs, sdrplay_api_TransferModeT mode, bool with_losses)
     CHECK(missing < static_cast<uint64_t>(n * (fs * 0.0006 + 2 * step)) + losses * 5 * step);
     std::sort(took.begin(), took.end());
     /* with nothing but the computer in the way: 100 ms are for an overloaded one */
-    CHECK(took[took.size() / 2] < 0.02);
-    CHECK(took.back() < 0.1);
+    CHECK(took[took.size() / 2] < 0.02 * unhurried);
+    CHECK(took.back() < 0.1 * unhurried);
     std::printf("%g MS/s%s: request to rfChanged %.1f ms median, %.1f ms most\n", fs / 1e6, with_losses ? ", losses" : "",
                 1e3 * took[took.size() / 2], 1e3 * took.back());
 }

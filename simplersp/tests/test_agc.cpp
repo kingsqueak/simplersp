@@ -368,7 +368,7 @@ void overload_events()
 /* 7.6: what makes an overload, at 2 MS/s in pieces of 0.5 ms */
 void overload()
 {
-    constexpr size_t n = 1000;
+    static constexpr size_t n = 1000; /* static, as MSVC wants it captured otherwise */
     const double rate = 2e6, piece = n / rate;
     /* the first so many samples of a piece clip */
     const auto with = [](size_t clipped) {
