@@ -51,6 +51,10 @@ jobs:
             os: ubuntu-24.04-arm
             cc: gcc
             cxx: g++
+    # named, as only then GitHub gives bash pipefail
+    defaults:
+      run:
+        shell: bash
     env:
       ASAN_OPTIONS: detect_leaks=0
       UBSAN_OPTIONS: print_stacktrace=1
@@ -67,7 +71,7 @@ jobs:
             echo "CC=${{ matrix.cc }}" >> "$GITHUB_ENV"
             echo "CXX=${{ matrix.cxx }}" >> "$GITHUB_ENV"
           fi
-          cmake --version | head -1
+          cmake --version
       - name: Let the thread sanitizer start on newer Linux kernels
         if: runner.os == 'Linux' && matrix.sanitize == 'thread'
         run: sudo sysctl vm.mmap_rnd_bits=28

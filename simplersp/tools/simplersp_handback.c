@@ -9,6 +9,11 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+/* for setenv, which glibc leaves out of plain C11 */
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200112L
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

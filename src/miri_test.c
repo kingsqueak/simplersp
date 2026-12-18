@@ -5333,6 +5333,7 @@ static int dxr2_amp_faults (mirisdr_dev_t *n, const uint32_t *hz, int hops, int 
     int ne, i, bad = 0, known = 0;
     uint32_t w = 0xFFFF, off_us = 1000000, c;
 
+    if (hops > (int) (sizeof h / sizeof h[0])) return -1;
     for (i = 0; i < hops; i++)
     {
         mirisdr_tune_config_default(&h[i]);

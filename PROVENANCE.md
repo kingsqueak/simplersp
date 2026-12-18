@@ -73,5 +73,6 @@ The writer is a language model and cannot list what its training held. No code w
 | `src/miri_eeprom.c` | includes `sys/random.h` on macOS | the macOS SDK's header, which declares `getentropy` there |
 | `src/events.c`, `src/miri_test.c` | a change is confirmed at once after lost packets when only one is on its way, with a test | own, after the approved design 4.4 |
 | `src/soft.c`, `src/scan.c`, `src/miri_test.c` | RSPdx-R2: the amplifier is off while the filter bank switches, with a test | spec 9 and the tester's report 1 (T1): what was measured, no code. The pins from the core's `src/sdrplay.c` |
+| `src/miri_test.c` | a bound on the number of hops in that RSPdx-R2 test, where GCC warned | own |
 | `README.md` | a section on simplersp: building, what it does and does not do, using it with a program, handing back, build options | own, from the spec and design |
 | `CMakeLists.txt` | option `ENABLE_SIMPLERSP`, off by default, adds the folder `simplersp/` | own |
