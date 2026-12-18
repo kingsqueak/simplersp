@@ -336,78 +336,142 @@ void own_times()
     CHECK(b.changes_after(at) == 1);
 }
 
-void overload()
+/* 7.6: the events, told one at a time */
+void overload_events()
 {
     Overload o;
-    Level loud, quiet;
 
-    loud.count = quiet.count = 2000;
-    loud.clipped = true;
-
-    CHECK(o.feed(quiet, 2e6) == Overload::none);
-    CHECK(o.feed(loud, 2e6) == Overload::detected);
+    CHECK(o.now(false) == Overload::none);
+    CHECK(o.now(true) == Overload::detected);
     /* nothing more until it is acknowledged, whatever happens */
-    for (int k = 0; k < 1000; k++) CHECK(o.feed(k % 2 ? loud : quiet, 2e6) == Overload::none);
+    for (int k = 0; k < 9; k++) CHECK(o.now(k % 2) == Overload::none);
+    CHECK(o.now(true) == Overload::none);
     CHECK(o.acknowledged() == Overload::none);
-    /* corrected after a quarter second without a clip */
-    int at = -1;
-
-    for (int k = 0; k < 400 && at < 0; k++)
-        if (o.feed(quiet, 2e6) == Overload::corrected) at = k;
-    CHECK(at >= 248 && at <= 250);
+    CHECK(o.now(false) == Overload::corrected);
     /* clipping again before the program said it heard: told once it does */
-    CHECK(o.feed(loud, 2e6) == Overload::none);
+    CHECK(o.now(true) == Overload::none);
     CHECK(o.acknowledged() == Overload::detected);
     /* and gone again before that is acknowledged: nothing to tell twice */
-    for (int k = 0; k < 400; k++) CHECK(o.feed(quiet, 2e6) == Overload::none);
+    CHECK(o.now(false) == Overload::none);
     CHECK(o.acknowledged() == Overload::corrected);
     CHECK(o.acknowledged() == Overload::none);
-
-    /* T14: clipping, quiet, clipping again, all before the acknowledgement, which comes while
-       it clips. Detected is still true: nothing to tell, until a quarter second after the
-       last clip */
+    /* T14: clipping, quiet, clipping again, all before the acknowledgement. Detected is still true */
     o.reset();
-    CHECK(o.feed(loud, 2e6) == Overload::detected);
-    for (int k = 0; k < 1000; k++) CHECK(o.feed(quiet, 2e6) == Overload::none);
-    for (int k = 0; k < 1000; k++) CHECK(o.feed(loud, 2e6) == Overload::none);
+    CHECK(o.now(true) == Overload::detected);
+    CHECK(o.now(false) == Overload::none && o.now(true) == Overload::none);
     CHECK(o.acknowledged() == Overload::none);
-    for (int k = 0; k < 1000; k++) CHECK(o.feed(loud, 2e6) == Overload::none);
-    at = -1;
-    for (int k = 0; k < 400 && at < 0; k++)
-        if (o.feed(quiet, 2e6) == Overload::corrected) at = k;
-    CHECK(at >= 248 && at <= 250);
+    CHECK(o.now(false) == Overload::corrected);
     o.reset();
-    CHECK(o.feed(quiet, 2e6) == Overload::none);
+    CHECK(o.now(false) == Overload::none);
+}
+
+/* 7.6: what makes an overload, at 2 MS/s in pieces of 0.5 ms */
+void overload()
+{
+    constexpr size_t n = 1000;
+    const double rate = 2e6, piece = n / rate;
+    /* the first so many samples of a piece clip */
+    const auto with = [](size_t clipped) {
+        std::vector<short> v(n, 100);
+
+        for (size_t k = 0; k < clipped; k++) v[k] = 32767;
+        return v;
+    };
+    const std::vector<short> quiet = with(0);
+    const auto feed = [&](ClipWatch &w, const std::vector<short> &v) { return w.feed(v.data(), quiet.data(), n, rate); };
+    /* s until it is what it was not, or -1 after a second */
+    const auto until = [&](ClipWatch &w, const std::vector<short> &v, bool what) {
+        for (double t = 0; t < 1; t += piece) {
+            (void) feed(w, v);
+            if (w.clipping() == what) return t + piece;
+        }
+        return -1.0;
+    };
+
+    {
+        /* clipping steadily, and the end of it */
+        ClipWatch w;
+        const double on = until(w, with(50), true), off = until(w, quiet, false);
+
+        CHECK(on > 0.0019 && on < 0.0045);
+        CHECK(off > 0.1 && off < 0.16);
+    }
+    {
+        /* one sample, or an impulse that rings for 0.4 ms, over and over */
+        ClipWatch w;
+
+        for (size_t clipped : {size_t{1}, size_t{800}})
+            for (int k = 0; k < 2000; k++) {
+                CHECK(feed(w, k % 200 ? quiet : with(clipped)) == !(k % 200));
+                CHECK(!w.clipping());
+            }
+    }
+    {
+        /* a little clipping, 4 samples every 5 ms, is an overload: 40 in 50 ms. 1 every 10 ms is not */
+        ClipWatch w, x;
+        double t = -1;
+
+        for (int k = 0; k < 400; k++) {
+            (void) feed(w, k % 10 ? quiet : with(4));
+            (void) feed(x, k % 20 ? quiet : with(1));
+            if (t < 0 && w.clipping()) t = (k + 1) * piece;
+        }
+        CHECK(t > 0 && t < 0.05 && w.clipping() && !x.clipping());
+    }
+    {
+        /* stays of which 1 ms counts, 7 ms apart: they add up, to begin and to end */
+        ClipWatch w;
+        double t = 0;
+        const auto stay = [&](const std::vector<short> &v) {
+            w.pass(0.007);
+            (void) feed(w, v);
+            (void) feed(w, v);
+            t += 0.008;
+        };
+
+        while (!w.clipping() && t < 1) stay(with(50));
+        CHECK(t < 0.05);
+        for (t = 0; w.clipping() && t < 1;) stay(quiet);
+        CHECK(t > 0.1 && t < 0.2);
+        /* time in which nothing is heard begins and ends nothing */
+        CHECK(until(w, with(50), true) > 0);
+        for (int k = 0; k < 100; k++) w.pass(0.01);
+        CHECK(w.clipping());
+        CHECK(until(w, quiet, false) > 0.005);
+        for (int k = 0; k < 100; k++) w.pass(0.01);
+        CHECK(!w.clipping());
+    }
 
     /* what counts as a clip */
-    Level l;
-    const short pairs[] = {100, -200, 31999, 5, 0, 0};
+    const auto clips = [](std::vector<short> i) {
+        ClipWatch w;
+        const std::vector<short> zero(i.size(), 0);
+        const bool as_i = w.feed(i.data(), zero.data(), i.size(), 2e6), as_q = ClipWatch().feed(zero.data(), i.data(), i.size(), 2e6);
 
-    l.add(pairs, 3);
-    CHECK(!l.clipped && l.count == 3);
-    CHECK(std::fabs(l.power - (100.0 * 100 + 200.0 * 200 + 31999.0 * 31999 + 25)) < 1);
-    const short more[] = {0, -32000};
+        CHECK(as_i == as_q);
+        return as_i;
+    };
 
-    l.add(more, 1);
-    CHECK(l.clipped && l.count == 4);
-
+    CHECK(!clips({100, 31999, 0, -31999}));
+    CHECK(clips({0, -32000}) && clips({32000}) && clips({-32768}));
     /* a converter that wraps: a jump from one end to the other, with no sample near either */
-    Level w;
-    const short wrapped[] = {30000, 100, -30000, 120, 29000, 90};
+    CHECK(clips({30000, -30000, 29000}));
+    CHECK(!clips({24000, -24000, 24000})); /* a tone at half the rate: 48000 apart */
+    {
+        /* also from one piece to the next, but not over a pause */
+        ClipWatch w;
+        const short a = 30000, b = -30000, zero = 0;
 
-    w.add(wrapped, 3);
-    CHECK(w.clipped);
-    Level fast;
-    const short loud_tone[] = {24000, 0, -24000, 0, 24000, 0}; /* at half the rate: 48000 apart */
-
-    fast.add(loud_tone, 3);
-    CHECK(!fast.clipped);
+        CHECK(!w.feed(&a, &zero, 1, 2e6) && w.feed(&b, &zero, 1, 2e6));
+        w.pass(0.001);
+        CHECK(!w.feed(&a, &zero, 1, 2e6));
+    }
 
     /* the signal's power leaves the DC out */
     Level d;
-    const short offset[] = {1100, 500, 900, 500, 1100, 500, 900, 500};
+    const short offset_i[] = {1100, 900, 1100, 900}, offset_q[] = {500, 500, 500, 500};
 
-    d.add(offset, 4);
+    d.add(offset_i, offset_q, 4);
     CHECK(std::fabs(d.signal_power() - 4 * 100.0 * 100) < 1);
     CHECK(d.power > 4 * 1000.0 * 1000);
 }
@@ -426,6 +490,7 @@ int main()
     clipping();
     off();
     own_times();
+    overload_events();
     overload();
     return check_result();
 }

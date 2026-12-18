@@ -717,6 +717,152 @@ static void overload()
     CHECK(t.r.uninit() == sdrplay_api_Success);
 }
 
+/* 7.6, test report 12: the converters clip for a while after each change, which is no overload.
+   A real one is found and ends as well while a program retunes all the time */
+static void overload_and_retunes()
+{
+    const double fs = 7.68e6;
+    /* what the converters do, by the sample: after a change, and otherwise */
+    std::atomic<bool> upset{true}, loud{false};
+    std::atomic<int> impulses{0};
+    std::atomic<uint64_t> turned{0}; /* the sample from which on loud is as it is now */
+    bool was_loud = false;
+    Radio1 r(SDRPLAY_RSPdx_ID);
+
+    r.l.signal = true;
+    r.fs() = fs;
+    r.p->devParams->mode = sdrplay_api_BULK;
+    r.stream->slower = unhurried;
+    r.stream->signal = [&](uint64_t n, int &i, int &q) {
+        const bool now = loud;
+        const int a = now || (upset && n - r.stream->shown < static_cast<uint64_t>(fs * 0.001)) ? 32700 : 2000;
+
+        if (now != was_loud) turned = n;
+        was_loud = now;
+        i = n & 8 ? a : -a;
+        q = n & 16 ? a : -a;
+        /* one sample, 10 times a second */
+        if (impulses && n % 768000 == 0) i = 32767;
+    };
+
+    int hops = 0;
+    /* a change each so many ms, of everything 7.6 may be upset by */
+    const auto hop = [&](int count, int ms) {
+        auto next = Clock::now();
+
+        for (int k = 0; k < count; k++, hops++) {
+            unsigned int what = sdrplay_api_Update_Tuner_Frf;
+
+            r.rf() = 225e6 + 15e6 * (hops % 3);
+            if (hops % 5 == 1) r.p->rxChannelA->tunerParams.gain.LNAstate = static_cast<unsigned char>(hops % 4), what = sdrplay_api_Update_Tuner_Gr;
+            if (hops % 5 == 2) r.gr() = 30 + hops % 20, what = sdrplay_api_Update_Tuner_Gr;
+            if (hops % 5 == 3) {
+                r.p->rxChannelA->tunerParams.bwType = hops % 2 ? sdrplay_api_BW_5_000 : sdrplay_api_BW_1_536;
+                what = sdrplay_api_Update_Tuner_BwType;
+            }
+            CHECK(r.update(what) == sdrplay_api_Success);
+            sleep_on_time(next += milliseconds(ms * unhurried));
+        }
+    };
+    /* when an event came, in seconds of the stream: the number of the block before it */
+    const auto when = [&](size_t k) {
+        std::lock_guard<std::mutex> lock(r.l.mutex);
+        const size_t b = r.l.overloads[k].blocks;
+
+        return b ? r.l.blocks[b - 1].number / fs : 0;
+    };
+    /* the sample's number, without the first 2 ms, which the program does not get */
+    const auto at_turn = [&] { return static_cast<double>(turned - r.stream->runs().back()) / fs - 0.002; };
+    const auto events = [&] {
+        std::lock_guard<std::mutex> lock(r.l.mutex);
+
+        return r.l.overloads.size();
+    };
+    const auto wait_events = [&](size_t n) { return r.l.wait([&] { return r.l.overloads.size() >= n; }); };
+    const auto acknowledge = [&] { CHECK(r.update(sdrplay_api_Update_Ctrl_OverloadMsgAck) == sdrplay_api_Success); };
+
+    CHECK(r.init() == sdrplay_api_Success);
+    CHECK(r.l.wait_blocks(20));
+    /* 100 changes a second, and 125: nothing to report */
+    hop(100, 10);
+    hop(60, 8);
+    CHECK(events() == 0);
+    CHECK(r.l.count(&Block::rf) > 50 && r.l.count(&Block::gr) > 50);
+    /* nor are single samples */
+    impulses = 1;
+    CHECK(r.l.wait_blocks(static_cast<size_t>(fs / 2 / Delivery::block)));
+    impulses = 0;
+    CHECK(events() == 0);
+
+    /* clipping all the time, with a program that goes on retuning, and one that does not */
+    for (const bool hopping : {true, false}) {
+        const size_t had = events();
+
+        loud = true;
+        if (hopping) hop(40, 8);
+        CHECK(wait_events(had + 1));
+        if (events() <= had) return;
+        CHECK(r.l.overloads[had].kind == sdrplay_api_Overload_Detected);
+        const double loud_at = at_turn();
+
+        CHECK(when(had) - loud_at < 0.05);
+        acknowledge();
+        /* no second event, and no end to it, from the retunes */
+        if (hopping) hop(40, 8);
+        CHECK(events() == had + 1);
+
+        loud = false;
+        if (hopping) hop(50, 8);
+        CHECK(wait_events(had + 2));
+        if (events() <= had + 1) return;
+        CHECK(r.l.overloads[had + 1].kind == sdrplay_api_Overload_Corrected);
+        CHECK(when(had + 1) - at_turn() < 0.2 && when(had + 1) > at_turn() + 0.05);
+        acknowledge();
+        std::printf("overload%s: told after %.0f ms, its end after %.0f ms\n", hopping ? " while retuning" : "",
+                    1e3 * (when(had) - loud_at), 1e3 * (when(had + 1) - at_turn()));
+    }
+    CHECK(events() == 4);
+    CHECK(r.uninit() == sdrplay_api_Success);
+
+    /* from the first sample on */
+    loud = true;
+    CHECK(r.init() == sdrplay_api_Success);
+    CHECK(wait_events(5));
+    CHECK(r.uninit() == sdrplay_api_Success);
+}
+
+/* 7.5, report 12: nor does the AGC take that clipping for a reason to step down. The level is
+   right, whatever the gain */
+static void agc_and_retunes()
+{
+    Radio1 r;
+    auto &agc = r.p->rxChannelA->ctrlParams.agc;
+
+    r.l.signal = true;
+    r.stream->slower = unhurried;
+    r.stream->signal = [&](uint64_t n, int &i, int &q) {
+        const int a = n - r.stream->shown < 2000 ? 32700 : 2000;
+
+        i = n & 8 ? a : -a;
+        q = n & 16 ? a : -a;
+    };
+    agc.enable = sdrplay_api_AGC_50HZ;
+    agc.setPoint_dBfs = -21;
+    CHECK(r.init() == sdrplay_api_Success);
+    CHECK(r.l.wait_blocks(20));
+
+    auto next = Clock::now();
+
+    for (int k = 0; k < 100; k++) {
+        r.rf() = 225e6 + 100e3 * (k % 7);
+        CHECK(r.update(sdrplay_api_Update_Tuner_Frf) == sdrplay_api_Success);
+        sleep_on_time(next += milliseconds(10 * unhurried));
+    }
+    CHECK(r.l.count(&Block::rf) > 80);
+    CHECK(r.l.count(sdrplay_api_GainChange) == 1);
+    CHECK(r.uninit() == sdrplay_api_Success);
+}
+
 /* 7.5 through the library: a tone whose level follows the tuner's gain */
 static void agc()
 {
@@ -1939,7 +2085,7 @@ static void wrap_around()
     sdrplay_api_GainValuesT values;
     const std::vector<int16_t> zeros(2 * 4032);
     auto d = std::make_shared<Delivery>(
-        &l, Delivery::Program{{Listener::stream, nullptr, nullptr}, &l, sdrplay_api_Tuner_A, &values, {}}, 100000,
+        &l, Delivery::Program{{Listener::stream, nullptr, nullptr}, &l, sdrplay_api_Tuner_A, &values, {}, {}}, 100000,
         [](const std::string &) { CHECK(!"failed"); });
     Item run(Item::What::run);
     const uint64_t far = (1ull << 32) - 4032 - 100;
@@ -1978,7 +2124,8 @@ static void targets_in_order()
     auto d = std::make_shared<Delivery>(
         &l,
         Delivery::Program{{Listener::stream, nullptr, nullptr}, &l, sdrplay_api_Tuner_A, &values,
-                          [&](const short *, const short *, size_t, uint64_t target) { heard = target; }},
+                          [&](const short *, const short *, size_t, uint64_t target, bool) { heard = target; },
+                          {}},
         100000, [](const std::string &) { CHECK(!"failed"); });
     Item run(Item::What::run), clean(Item::What::clean), now(Item::What::now);
 
@@ -2074,7 +2221,7 @@ int main(int argc, char **argv)
         if (std::strchr(only, 'f')) { failures(); reopen(); unplugged(); }
         if (std::strchr(only, 'b')) board();
         if (std::strchr(only, 'u')) duo();
-        if (std::strchr(only, 'o')) overload();
+        if (std::strchr(only, 'o')) { overload(); overload_and_retunes(); agc_and_retunes(); }
         if (std::strchr(only, 'a')) { agc(); agc_in_band(); agc_clip_outside(); }
         if (std::strchr(only, 't')) targets_in_order();
         if (std::strchr(only, 'r')) {
@@ -2108,6 +2255,8 @@ int main(int argc, char **argv)
     corrections();
     board();
     overload();
+    overload_and_retunes();
+    agc_and_retunes();
     agc();
     agc_in_band();
     agc_clip_outside();

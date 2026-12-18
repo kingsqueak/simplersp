@@ -40,6 +40,9 @@ public:
     std::function<void(uint64_t, int &, int &)> signal;
     /* The tuner's baseband gain in force at the sample being written, for a signal that follows it */
     std::atomic<int> baseband{0};
+    /* The first sample that shows the setting in force at the sample being written, for a signal
+       that upsets the converters after each change */
+    std::atomic<uint64_t> shown{0};
 
     /* A setting the receiver took */
     struct Tune {
@@ -168,8 +171,10 @@ private:
         const size_t at = to.size();
 
         for (; !flips_.empty() && flips_.front() <= first; flips_.pop_front()) level_ = !level_;
-        for (; applied_ < tunes_.size() && tunes_[applied_].shows <= first; applied_++)
+        for (; applied_ < tunes_.size() && tunes_[applied_].shows <= first; applied_++) {
             baseband = static_cast<int>(tunes_[applied_].config.gain.baseband);
+            shown = tunes_[applied_].shows;
+        }
         next_ += step_;
         if (lose > 0) {
             lose--;
