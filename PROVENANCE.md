@@ -62,6 +62,7 @@ The writer is a language model and cannot list what its training held. No code w
 | `simplersp/tests/defaults.inc` | made by `tests/make_abi_checks.py` from the PDF's text, not from the code |
 | `simplersp/tests/fake_usb.h`, `test_receivers.cpp` | own, from spec 2.4, 2.5, 3.4, 4 and 10.6 |
 | `simplersp/tools/simplersp_handback.c` | spec 4.17 and the tester's report 1 (T2), simplersp's own header. `MIRISDR_OPEN_ROM_ON_CLOSE` from the core's `doc/c-api.md` |
+| `simplersp/tests/pace.h` | own. Windows' waitable timers from general knowledge of its documented functions, checked against MinGW's headers |
 | `simplersp/tests/fake_stream.h` | own. The form of a USB packet from the core's `src/events.c`, `src/async.c`, `src/convert/` and its test `src/miri_test.c` |
 | `simplersp/tests/test_stream.cpp` | own, from spec 4 to 6 and 10, and 5.2 to 5.4 with Q6 to Q8 |
 | `.github/workflows/simplersp.yml` | own, from spec 2.2 and 11. How libusb and pthreads4w are set up on Windows is taken from the core's `.github/workflows/windows.yml`. The workflow syntax and the runner names are from general knowledge of GitHub Actions, not looked up |

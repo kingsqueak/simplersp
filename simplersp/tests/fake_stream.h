@@ -22,6 +22,7 @@
 
 #include "check.h"
 #include "mirisdr.h"
+#include "pace.h"
 
 class FakeStream {
 public:
@@ -134,7 +135,7 @@ public:
             due += std::chrono::nanoseconds(static_cast<int64_t>(1e9 * slower * packets * step_ / rate_));
             /* a computer that cannot keep up gets a slower receiver */
             if (due < Clock::now() - std::chrono::milliseconds(20)) due = Clock::now();
-            std::this_thread::sleep_until(due);
+            sleep_on_time(due);
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(ignore_cancel));
         return end(0);

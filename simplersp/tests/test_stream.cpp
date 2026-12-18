@@ -34,6 +34,20 @@
 using namespace simplersp;
 using std::chrono::milliseconds;
 
+/* Built with a sanitizer, the delivery may not keep up with 10 MS/s, and then loses samples as it
+   should. A part that counts them runs so many times slower there */
+#if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
+static constexpr int unhurried = 8;
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer) || __has_feature(address_sanitizer)
+static constexpr int unhurried = 8;
+#else
+static constexpr int unhurried = 1;
+#endif
+#else
+static constexpr int unhurried = 1;
+#endif
+
 static std::string prefix;
 
 static double seconds_since(Clock::time_point t)
@@ -285,7 +299,9 @@ struct Tones {
             /* a little noise, as a real converter has, so that rounding makes no tones */
             noise_ = noise_ * 1664525u + 1013904223u;
 
-            double re = dc_i + ((noise_ >> 16) % 129) - 64.0, im = dc_q + ((noise_ >> 24) % 129) - 64.0;
+            /* signed, as an offset below 0 is */
+            double re = dc_i + static_cast<int>((noise_ >> 16) % 129) - 64;
+            double im = dc_q + static_cast<int>((noise_ >> 24) % 129) - 64;
             std::lock_guard<std::mutex> lock(mutex);
 
             for (const Tone &t : tones) {
@@ -1309,7 +1325,7 @@ static void rapid_updates(bool with_losses)
         CHECK(r.update(k % 2 ? sdrplay_api_Update_Tuner_Frf | sdrplay_api_Update_Tuner_Gr : sdrplay_api_Update_Tuner_Frf)
               == sdrplay_api_Success);
         longest = std::max(longest, seconds_since(t));
-        std::this_thread::sleep_for(std::chrono::microseconds(300));
+        sleep_on_time(Clock::now() + std::chrono::microseconds(300));
     }
     const auto asked = Clock::now();
 
@@ -1357,10 +1373,10 @@ static void losses_and_slow_callbacks()
         CHECK(r.l.wait_blocks(30));
     }
     CHECK(r.l.check_numbers() == (1 + 2 + 15 + 16 + 17 + 40) * 504);
-    r.stream->slower = 1;
+    r.stream->slower = unhurried;
 
-    /* 25 ms now and then costs nothing */
-    std::atomic<int> slow{0}, ms{25};
+    /* 25 ms now and then costs nothing: the ring holds 200 ms. Both longer when the stream is slower */
+    std::atomic<int> slow{0}, ms{25 * unhurried};
     {
         std::lock_guard<std::mutex> lock(r.l.mutex);
 
@@ -1373,11 +1389,12 @@ static void losses_and_slow_callbacks()
     }
     for (int k = 0; k < 5; k++) {
         slow = 1;
-        std::this_thread::sleep_for(milliseconds(150));
+        std::this_thread::sleep_for(milliseconds(150 * unhurried));
     }
     CHECK(r.l.check_numbers() == (1 + 2 + 15 + 16 + 17 + 40) * 504);
 
     /* half a second does. The change meanwhile is not forgotten */
+    r.stream->slower = 1;
     ms = 500;
     slow = 1;
     std::this_thread::sleep_for(milliseconds(20));
@@ -2060,6 +2077,13 @@ int main(int argc, char **argv)
         if (std::strchr(only, 'o')) overload();
         if (std::strchr(only, 'a')) { agc(); agc_in_band(); agc_clip_outside(); }
         if (std::strchr(only, 't')) targets_in_order();
+        if (std::strchr(only, 'r')) {
+            retunes(2e6, sdrplay_api_ISOCH, false);
+            retunes(7.68e6, sdrplay_api_BULK, false);
+            retunes(2e6, sdrplay_api_ISOCH, true);
+        }
+        if (std::strchr(only, 'h')) { rapid_updates(false); rapid_updates(true); }
+        if (std::strchr(only, 's')) losses_and_slow_callbacks();
         return check_result();
     }
     plain(2e6, sdrplay_api_ISOCH, false);
