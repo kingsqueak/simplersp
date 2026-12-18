@@ -178,6 +178,14 @@ if(MIRISDR_SOAPY)
     add_subdirectory(src/soapy)
 endif()
 
+# SDRplay's API 3.15 on top of this library, see doc/simplersp-spec.md
+option(ENABLE_SIMPLERSP "Build simplersp" OFF)
+if(ENABLE_SIMPLERSP)
+    enable_language(CXX)
+    enable_testing()
+    add_subdirectory(simplersp)
+endif()
+
 ########################################################################
 # Create Pkg Config File
 ########################################################################

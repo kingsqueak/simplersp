@@ -708,6 +708,32 @@ static uint32_t mirisdr_frontend_flags (int flavour)
 #define MIRISDR_EXP_SETTLE_US   200     /* after a front end pin switched, before the tuner's words */
 #define MIRISDR_OVR14_CAL_HELD  0x841   /* register 14's holds of the VCO, the up-converter and the finer control */
 
+/* RSPdx-R2: its amplifier (A5 low) is kept off while the filter bank switches, and for a time
+   after. Switched with the amplifier on, the bank can leave it 6-10 dB low until it is next
+   switched off: about half of the tunes that came from another band, and every first tune
+   after an open (2026-12-16 and 17, 162 MHz from 30, 100, 300, 900 and 5 MHz). 400 us off
+   after the switch was enough, 200 sometimes not. A first tune counts as a switch, as nothing
+   says which bank the receiver was left on. The bank's pins: B7 B6 A7 the path, B1 B0 the filter */
+#define DXR2_BANK_PINS          0xC380u
+#define DXR2_AMP_OFF_US         600
+
+static int mirisdr_dxr2_amp_off (mirisdr_dev_t *p, uint16_t to, int valid)
+{
+    uint16_t was = p->exp_iodir[0];
+    int r = 0;
+
+    if ((p->hw_flavour != MIRISDR_HW_RSPDXR2) || (to & SDRPLAY_A5)) return 0;
+    if (valid && !((was ^ to) & DXR2_BANK_PINS)) return 0;
+
+    /* off on the old bank first: A7 and A5 are in one byte, and would switch together */
+    if (valid && !(was & SDRPLAY_A5)) r |= mirisdr_sdrplay_send(p, 0, was | SDRPLAY_A5);
+    r |= mirisdr_sdrplay_send(p, 0, to | SDRPLAY_A5);
+    if (p->fw_ours && p->fw_list_at) r |= mirisdr_write_reg(p, MIRISDR_LIST_WAIT_US, DXR2_AMP_OFF_US);
+    else { r |= mirisdr_batch_flush(p); usleep(DXR2_AMP_OFF_US); }
+
+    return r ? -1 : 0;
+}
+
 /* Nothing hears the selected tuner under direct sampling (ds), or when the stream does not
    take it. Left running, a strong signal on it still shows in what is heard (seen on the
    RSPdx-R2's direct sampling path), so it rests in standby */
@@ -733,6 +759,7 @@ static int mirisdr_tune_send (mirisdr_dev_t *p, const mirisdr_tune_words_t *w, c
 
     /* front-end words: settling for the tune's report */
     p->kind_us = MIRISDR_SETTLE_FRONTEND_US;
+    if ((fe->fields & MIRISDR_FRONTEND_RAW_EXP1) && (mirisdr_dxr2_amp_off(p, fe->expander[0], valid & 1) < 0)) r = -1;
     if ((fe->fields & MIRISDR_FRONTEND_RAW_EXP1) &&
         ((mirisdr_duo_close(p, fe->expander[0]) < 0) || (mirisdr_sdrplay_send(p, 0, fe->expander[0]) < 0))) r = -1;
     if ((fe->fields & MIRISDR_FRONTEND_RAW_EXP2) && (mirisdr_sdrplay_send(p, 1, fe->expander[1]) < 0)) r = -1;

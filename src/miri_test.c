@@ -3954,6 +3954,59 @@ static tres_t t_dec_changes (void)
     return bad ? T_FAIL : T_PASS;
 }
 
+/* One change on its way and packets lost: the marker's level after the gap tells whether the
+   flip was in it, so the reports do not wait for the marker to be quiet */
+static tres_t t_dec_changes_lost (void)
+{
+    mirisdr_dev_t *d;
+    mirisdr_tune_config_t c;
+    mirisdr_stream_result_t sr;
+    int flips[32], nf = 0, bad = 0, i, a, b, blk = 10;
+    uint64_t rate, S = DEC_STEP, want;
+
+    memset(&dec, 0, sizeof dec);
+    chg_seen_n = 0;
+    if (mirisdr_open_null(&d, "504_S8") < 0) { say("no null device"); return T_FAIL; }
+    mirisdr_set_gap_fill(d, 0);
+    mirisdr_get_stream(d, NULL, &sr);
+    rate = sr.adc_rate;
+    mirisdr_set_change_callback(d, chg_test_cb, NULL);
+    mirisdr_get_tune(d, 0, &c, NULL);
+    chg_feed(d, 0, blk, flips, nf);
+
+    /* each tune with blocks blk + 2 to blk + 4 lost, and the flip in turn in the first, the
+       second and the last of them, in the block after them, and two blocks later */
+    for (i = 0; i < 20; i++, blk += 10) {
+        int at = blk + 2 + i % 5 + (i % 5 == 4), hidden = at < blk + 5, clean = hidden ? blk + 5 : at;
+
+        c.frequency = 100000000 + 100000 * (uint32_t) i;
+        c.change_tag = (uint32_t) i + 1;
+        if (mirisdr_tune(d, 0, &c, NULL) < 0) { bad++; say("tune %d failed", i); }
+        flips[nf++] = at;
+        chg_feed(d, blk, blk + 2, flips, nf);
+        chg_feed(d, blk + 5, blk + 10, flips, nf);
+
+        a = chg_find(MIRISDR_CHANGE_DIRTY, c.change_tag); b = chg_find(MIRISDR_CHANGE_CLEAN, c.change_tag);
+        want = (uint64_t) clean * S + ((uint64_t) chg_settle(c.change_tag) * rate + 999999) / 1000000;
+        /* a flip first seen in the block after the gap may have been written in it: dirty
+           from the last block before it */
+        if (a < 0 || b < 0 || chg_seen[a].index != (uint64_t) (clean == blk + 5 ? blk + 1 : at - 1) * S ||
+            chg_seen[b].index != want || !chg_seen[b].result ||
+            !(chg_seen[b].flags & MIRISDR_CHANGE_UNCERTAIN) != (clean != blk + 5)) {
+            bad++; say("flip in block %d, %d to %d lost: dirty %lld, clean %lld (flags %x), %lld expected", at, blk + 2,
+                       blk + 4, a < 0 ? -1LL : (long long) chg_seen[a].index, b < 0 ? -1LL : (long long) chg_seen[b].index,
+                       b < 0 ? 0 : chg_seen[b].flags, (long long) want);
+            break;
+        }
+    }
+    if (!bad && chg_seen_n != 40) { bad++; say("%d reports, not 40", chg_seen_n); }
+
+    mirisdr_set_change_callback(d, NULL, NULL);
+    mirisdr_close(d);
+    if (!bad) say("20 tunes with packets lost, each confirmed at once");
+    return bad ? T_FAIL : T_PASS;
+}
+
 static tres_t t_dec_ir (void)
 {
     mirisdr_dev_t *d;
@@ -5266,6 +5319,103 @@ static int plan_exp_word (mirisdr_dev_t *n, const mirisdr_tune_config_t *c)
     mirisdr_scan_free(s);
 
     return (a < 0 || b < 0) ? -1 : (b << 8) | a;
+}
+
+/* RSPdx-R2: the amplifier (A5 low) is off whenever the filter bank's pins (B7 B6 A7 B1 B0)
+   change, and stays off for 400 us or more after. The words as a list sends them, a byte at a
+   time. The first hop of a pass starts from a bank nobody knows. Returns the number of
+   faults, -1 if the hops do not compile; *waits gets the number of such waits */
+static int dxr2_amp_faults (mirisdr_dev_t *n, const uint32_t *hz, int hops, int *waits)
+{
+    mirisdr_tune_config_t h[4];
+    mirisdr_scan_t *s;
+    const mirisdr_list_entry_t *e;
+    int ne, i, bad = 0, known = 0;
+    uint32_t w = 0xFFFF, off_us = 1000000, c;
+
+    for (i = 0; i < hops; i++)
+    {
+        mirisdr_tune_config_default(&h[i]);
+        h[i].frequency = hz[i];
+        h[i].override.hold_lna = 1;
+        h[i].override.lna_cal = 8;
+        h[i].gain.mode = MIRISDR_GAIN_TOTAL;    /* all there is, so the amplifier is on where there is one */
+        h[i].gain.total = 200;
+    }
+    if (mirisdr_scan_compile(n, 0, h, (uint32_t) hops, 4, &s) < 0) return -1;
+
+    *waits = 0;
+    for (c = 0; c < mirisdr_scan_chunks(s); c++)
+    for (i = 0, ne = mirisdr_scan_chunk(s, c, &e); i < ne; i++)
+    {
+        uint32_t to = w;
+
+        if (e[i].reg == MIRISDR_LIST_WAIT_US)
+        {
+            off_us += e[i].val;
+            if (e[i].val >= 400) (*waits)++;
+            continue;
+        }
+        if ((e[i].reg != 0x0D) || !i || (e[i - 1].reg != 0x0C)) continue;
+        if (e[i].val == 0x4000) to = (w & 0xFF00) | ((e[i - 1].val >> 8) & 0xFF);
+        else if (e[i].val == 0x4001) to = (w & 0x00FF) | (e[i - 1].val & 0xFF00);
+        else continue;
+
+        /* the bank moves: off before and after, and the time starts again */
+        if (!known || ((to ^ w) & 0xC380))
+        {
+            if ((known && !(w & 0x20)) || !(to & 0x20)) bad++;
+            off_us = 0;
+        }
+        else if ((w & 0x20) && !(to & 0x20) && (off_us < 400)) bad++;
+        if (e[i].val == 0x4001) known = 1;
+        w = to;
+    }
+
+    mirisdr_scan_free(s);
+
+    return bad;
+}
+
+static tres_t t_plan_dxr2_amp (void)
+{
+    static const struct { uint32_t hz[3]; int hops, waits; const char *what; } t[] = {
+        { { 150000000, 160000000, 0 },         2, 1, "the first tune, then inside band III" },
+        { { 150000000, 100000000, 900000000 }, 3, 2, "band III to VHF, then inside its path" },
+        { { 150000000, 300000000, 1300000000 }, 3, 3, "band III, 250-300 and L band" },
+        { { 5000000, 20000000, 0 },            2, 0, "HF, where the amplifier is off" },
+        { { 5000000, 150000000, 5000000 },     3, 1, "HF, band III and back" },
+    };
+    mirisdr_dev_t *n;
+    unsigned i;
+    int bad = 0;
+
+    if (mirisdr_open_null(&n, "252_S16") < 0) { say("no null device"); return T_FAIL; }
+    mirisdr_set_hw_flavour(n, MIRISDR_HW_RSPDXR2);
+
+    for (i = 0; i < sizeof t / sizeof t[0]; i++)
+    {
+        int waits = 0, f = dxr2_amp_faults(n, t[i].hz, t[i].hops, &waits);
+
+        if (f || (waits != t[i].waits))
+        {
+            bad++;
+            say("%s: %d times on at a switch or too soon after, %d waits, not %d", t[i].what, f, waits, t[i].waits);
+        }
+    }
+
+    /* no other board gets the wait */
+    mirisdr_set_hw_flavour(n, MIRISDR_HW_RSP1B);
+    {
+        int waits = 0;
+
+        (void) dxr2_amp_faults(n, t[1].hz, t[1].hops, &waits);
+        if (waits) { bad++; say("the RSP1B waits %d times", waits); }
+    }
+
+    mirisdr_close(n);
+    if (!bad) say("off at every switch of the bank and 400 us after, at the first tune too; no wait inside a bank, at HF, or on the RSP1B");
+    return bad ? T_FAIL : T_PASS;
 }
 
 /* The expander frames and register 8 of a tune, from its compiled list: the words each
@@ -8673,6 +8823,7 @@ static const struct {
     { "decode",   "headers under an anchor",    t_dec_anchor          },
     { "decode",   "IR runs under a full count", t_dec_ir              },
     { "decode",   "change reports",             t_dec_changes         },
+    { "decode",   "change reports after a loss", t_dec_changes_lost   },
 
     { "plan",     "tune config rules",          t_plan_tune           },
     { "plan",     "stream config rules",        t_plan_stream         },
@@ -8684,6 +8835,7 @@ static const struct {
     { "plan",     "stream following the tune",  t_plan_follow         },
     { "plan",     "frontend with the tune",     t_plan_frontend       },
     { "plan",     "RSPdx-R2 front end",         t_plan_dxr2           },
+    { "plan",     "RSPdx-R2 amplifier at a bank switch", t_plan_dxr2_amp },
     { "plan",     "RSP2 front end",             t_plan_rsp2           },
     { "plan",     "RSP1A front end",            t_plan_rsp1a          },
     { "plan",     "front end caps",             t_plan_caps           },

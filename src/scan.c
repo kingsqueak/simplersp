@@ -169,11 +169,13 @@ static int mirisdr_scan_hop_words (mirisdr_dev_t *sh, mirisdr_dev_t *p, const mi
 
     if (mirisdr_tune_apply(sh, c, 0, &h->res) < 0) goto refused;
 
-    /* the only wait a hop takes is the front end's settling after its word changed: a
-       calibration's would hold the list far longer */
+    /* the only waits a hop takes are the front end's settling after its word changed, and the
+       RSPdx-R2's amplifier off after its filter bank switched: a calibration's would hold the
+       list far longer */
     for (i = from; i < sh->scan.rec_n; i++)
     {
-        if ((sh->scan.rec[i].reg == MIRISDR_LIST_WAIT_US) && (sh->scan.rec[i].val != MIRISDR_EXP_SETTLE_US))
+        if ((sh->scan.rec[i].reg == MIRISDR_LIST_WAIT_US) && (sh->scan.rec[i].val != MIRISDR_EXP_SETTLE_US) &&
+            (sh->scan.rec[i].val != DXR2_AMP_OFF_US))
         {
             fprintf(stderr, "hop %u: would calibrate in the list\n", k);
             return -1;

@@ -42,10 +42,12 @@ static void mirisdr_scan_latch (mirisdr_dev_t *p, uint16_t w, uint16_t x, uint64
 
 /*
  * Change reports. Each marker flip written while a change callback is set is queued with
- * the level it leaves; the stream's flips are matched to the queue in order. If they cannot
- * be matched (lost packets, wrong level, a flip not seen in time, a failed write), the
- * outstanding changes are reported UNCERTAIN: dirty from where they could have started,
- * clean once the marker has been quiet long enough for every flip to have shown.
+ * the level it leaves; the stream's flips are matched to the queue in order. With one flip
+ * to come, lost packets do not hide it: the level after them says whether it was in them.
+ * If flips cannot be matched (packets lost with several to come, wrong level, a flip not
+ * seen in time, a failed write), the outstanding changes are reported UNCERTAIN: dirty from
+ * where they could have started, clean once the marker has been quiet long enough for every
+ * flip to have shown.
  */
 #define MIRISDR_CHG_LATE_MS     500
 #define MIRISDR_CHG_QUIET_MS    250
@@ -218,16 +220,25 @@ static void mirisdr_chg_latch (mirisdr_dev_t *p, int toggled, int level, uint64_
 
     if (!p->chg.unsure) {
         mirisdr_chg_t *c = NULL;
+        int unseen = 0;
 
         for (k = 0; k < p->chg.n; k++) {
             if (!mirisdr_chg_nth(p, k)->seen) {
-                c = mirisdr_chg_nth(p, k);
-                break;
+                if (!unseen++) c = mirisdr_chg_nth(p, k);
             }
         }
 
-        if (c && gap) {
-            /* packets lost: a flip may have been in them */
+        if (c && gap && (unseen == 1) && (toggled == (c->level == level))) {
+            /* packets lost, one flip to come. If the level is the new one it was in them, or
+               written in the last packet before them or the last of them: clean from here */
+            if (toggled) {
+                c->seen = 1;
+                c->flags |= MIRISDR_CHANGE_UNCERTAIN;
+                c->dirty = (before >= step) ? before - step : 0;
+                c->from = index;
+            }
+        } else if (c && gap) {
+            /* packets lost: flips may have been in them */
             mirisdr_chg_unsure(p, (before >= step) ? before - step : 0);
         } else if (c && toggled && (c->level != level)) {
             mirisdr_chg_unsure(p, ((index >= step) && (index - step < c->pos)) ? index - step : c->pos);

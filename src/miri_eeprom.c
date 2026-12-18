@@ -30,6 +30,11 @@
 #include <unistd.h>
 #endif
 
+/* macOS declares getentropy() here, not in unistd.h */
+#ifdef __APPLE__
+#include <sys/random.h>
+#endif
+
 /* for the functions that end the program, so the compiler knows they do not come back */
 #if defined(__GNUC__) || defined(__clang__)
 #define MIRI_NORETURN __attribute__((noreturn))

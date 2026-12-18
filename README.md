@@ -68,6 +68,42 @@ Linux has its own drivers for these chips, `msi2500` and `msi001`. They USB ids 
 
 The first line keeps the drivers from loading from the next boot on, the second unloads them now.
 
+<h3>simplersp</h3>
+
+`simplersp` is a library with the 20 functions of SDRplay's API 3.15, on top of this one. A program made for SDRplay's API can use the receivers through it without SDRplay's service. The full description is in [the specification](doc/simplersp-spec.md) and [the design](doc/simplersp-design.md). It is not built by default.
+
+    cmake -DENABLE_SIMPLERSP=ON ..
+    make
+    ctest
+    sudo make install
+
+The tests need no receiver: they run the library on made-up USB data. It builds on macOS, Linux and Windows (MSVC or MSYS2), with libusb 1.0 as for the rest of this library.
+
+**What it does.** Listing, selecting and releasing receivers, the lock between programs, streaming, `Update` with the events and sample flags the PDF describes, the AGC, overload messages, the antennas, notches, bias-T and reference output, and the RSPduo in single tuner mode on either tuner, with both swaps of that mode. Several receivers can be open in one program at once. A receiver that stops sending is restarted in the same process; one that is unplugged gives `DeviceRemoved`.
+
+**What it does not do.** These are refused with `NotEnabled` or `InvalidMode`, never accepted and ignored:
+
+  - HDR mode on the RSPdx.
+  - The RSPduo's dual tuner mode and its rate swap, and master and slave between two programs.
+  - Synchronous updates, fixed LO modes and the ADS-B modes.
+
+**Tested on receivers:** the RSPdx and the RSP1, on macOS. The other models are untested until an owner reports.
+
+**Your own program** includes `simplersp/sdrplay_api.h` and links with `-lsimplersp`. It is installed as `libsimplersp` (`simplersp.dll` on Windows), and never under SDRplay's names or in SDRplay's folders.
+
+**A released program, unchanged.** Build with `-DSIMPLERSP_TEST_COPY=ON`. That puts a copy of the library under SDRplay's file name in the build folder, `simplersp/copy`; it is never installed. If the program asks for another file name (`otool -L` on macOS, `ldd` on Linux), give it with `-DSIMPLERSP_TEST_COPY_NAME=`. Then start the program with that folder first in `DYLD_LIBRARY_PATH` (macOS) or `LD_LIBRARY_PATH` (Linux), or put the copy next to the program's `.exe` (Windows). macOS ignores `DYLD_LIBRARY_PATH` for programs signed with the hardened runtime.
+
+**Handing back.** After simplersp has used a receiver, SDRplay's own service cannot use it until it is plugged in again, or handed back. Run `simplersp_handback` when no program is using the receiver, or give it serial numbers to hand back only those. With `SIMPLERSP_ROM_ON_CLOSE=1` in a program's environment, simplersp hands each receiver back when the program closes it. Closing and the next opening then take about a second longer each.
+
+**The bias-T** is switched off by `Uninit`, `ReleaseDevice` and `Close`, and when a program ends on macOS and Linux. On Windows a program that ends without them can leave it on, until the next program selects the receiver.
+
+**USB access** is the same as for the rest of this library: on Linux, `mirisdr.rules` and the kernel's drivers kept away, as above.
+
+**Build options:**
+
+  - `SIMPLERSP_SANITIZE`, such as `address,undefined` or `thread`, builds simplersp and its tests with those sanitizers (GCC and Clang).
+  - `SIMPLERSP_TEST_COPY` and `SIMPLERSP_TEST_COPY_NAME`, as above.
+
 <h2>Credits</h2>
 
 Thanks to Nicolas Kulaga for remote access to SDRplay receivers. The support for the RSP2, RSPdx and RSP1A was mapped and tested on them.

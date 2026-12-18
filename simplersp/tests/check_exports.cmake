@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Fails unless LIBRARY gives out exactly the functions in FUNCTIONS
+if(APPLE)
+    set(_flags -gUj)
+    set(_prefix "_")
+else()
+    set(_flags -D --defined-only -P)
+    set(_prefix "")
+endif()
+
+execute_process(COMMAND ${NM} ${_flags} ${LIBRARY} OUTPUT_VARIABLE _out RESULT_VARIABLE _r)
+if(_r)
+    message(FATAL_ERROR "nm failed on ${LIBRARY}")
+endif()
+
+string(REGEX REPLACE "\n$" "" _out "${_out}")
+string(REPLACE "\n" ";" _out "${_out}")
+set(_found "")
+foreach(_l ${_out})
+    string(REGEX REPLACE " .*" "" _l "${_l}")
+    list(APPEND _found "${_l}")
+endforeach()
+set(_want "")
+foreach(_f ${FUNCTIONS})
+    list(APPEND _want "${_prefix}sdrplay_api_${_f}")
+endforeach()
+
+list(SORT _found)
+list(SORT _want)
+list(LENGTH _want _n)
+if(NOT _n EQUAL 20 OR NOT "${_found}" STREQUAL "${_want}")
+    message(FATAL_ERROR "wanted: ${_want}\nfound: ${_found}")
+endif()
